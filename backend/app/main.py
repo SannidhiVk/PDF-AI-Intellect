@@ -23,6 +23,7 @@ load_dotenv()  # noqa: E402 — intentionally before service imports
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import StreamingResponse  # noqa: E402
 from pydantic import BaseModel, EmailStr, Field  # noqa: E402
 from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 from typing import Literal, Optional  # noqa: E402
@@ -33,7 +34,9 @@ from slowapi.errors import RateLimitExceeded  # noqa: E402
 
 from app.auth import get_current_user  # noqa: E402
 from app.services import ai_service, db_service, pdf_service  # noqa: E402
+from app.services import redis_service  # noqa: E402
 import asyncio
+import json
 
 # ── Rate Limiter (SlowAPI — per-IP token bucket) ──────────────────────────────
 # Key function: identify callers by their real IP.
@@ -809,6 +812,129 @@ async def chat_multi(request: Request, body: MultiChatRequest, user_id: str = De
         sources_used=len(context_chunks),
     )
 
+# ── Endpoint 3c: Streaming Chat (SSE) ────────────────────────────────────────
+# POST /api/chat/stream  — same auth + RAG logic as /api/chat, but streams
+# Groq tokens via text/event-stream so the user sees words appear in real-time.
+# Also incorporates Tier-2 Redis cache: if the exact (scope, question) was
+# answered within the last hour, the cached answer is streamed back instantly
+# without touching the vector DB or Groq.
+
+@app.post(
+    "/api/chat/stream",
+    summary="Streaming RAG chat (SSE) — authenticated",
+    tags=["AI"],
+)
+@limiter.limit("30/minute")
+async def chat_stream(request: Request, body: ChatRequest, user_id: str = Depends(get_current_user)):
+    """
+    SSE streaming version of POST /api/chat.
+
+    Emits a sequence of newline-delimited JSON events:
+      {"type": "source_count", "sources": <int>}
+      {"type": "token",        "token":   "<delta>"}
+      ...repeated per token...
+      {"type": "done"}
+
+    On error, emits:
+      {"type": "error", "detail": "<message>"}
+
+    If a Redis-cached answer exists for this exact question + scope, the
+    cache hit is streamed instantly as a single token without LLM/vector calls.
+    """
+    if not body.question.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Question must not be empty.",
+        )
+    if not body.batch_id and not body.document_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Must provide either 'batch_id' or 'document_id'.",
+        )
+
+    # Verify ownership
+    if body.batch_id:
+        batch = db_service.get_batch_by_id(body.batch_id, user_id=user_id)
+        if not batch:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found or you do not have permission to access it.")
+    elif body.document_id:
+        doc = db_service.get_document_by_id(body.document_id, user_id=user_id)
+        if not doc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found or you do not have permission to access it.")
+
+    scope_id = body.batch_id or body.document_id or ""
+    question = body.question
+    history = [h.model_dump() for h in body.chat_history]
+
+    def _generate():
+        # ── Tier-2 cache check: return cached answer instantly ────────────────
+        cached_answer = redis_service.get_cached_rag_answer(scope_id, question)
+        if cached_answer:
+            yield f"data: {json.dumps({'type': 'source_count', 'sources': 0, 'cached': True})}\n\n"
+            yield f"data: {json.dumps({'type': 'token', 'token': cached_answer})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
+        # ── Embedding (Tier-1 cache handled inside generate_query_embedding) ──
+        try:
+            query_embedding = ai_service.generate_query_embedding(question)
+        except Exception as exc:
+            detail = str(exc)
+            yield f"data: {json.dumps({'type': 'error', 'detail': detail})}\n\n"
+            return
+
+        # ── Vector search ────────────────────────────────────────────────────
+        RAG_MATCH_COUNT = 8 if body.batch_id else 5
+        try:
+            if body.batch_id:
+                context_chunks = db_service.search_similar_chunks_by_batch(
+                    batch_id=body.batch_id,
+                    query_embedding=query_embedding,
+                    match_count=RAG_MATCH_COUNT,
+                    match_threshold=0.0,
+                )
+            else:
+                context_chunks = db_service.search_similar_chunks(
+                    document_id=body.document_id,
+                    query_embedding=query_embedding,
+                    match_count=RAG_MATCH_COUNT,
+                    match_threshold=0.0,
+                )
+        except RuntimeError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': f'Vector search failed: {exc}'})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'source_count', 'sources': len(context_chunks)})}\n\n"
+
+        # ── Stream Groq tokens ───────────────────────────────────────────────
+        full_answer_parts: list[str] = []
+        try:
+            for token in ai_service.stream_rag_answer(
+                question=question,
+                context_chunks=context_chunks,
+                chat_history=history,
+            ):
+                full_answer_parts.append(token)
+                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        # ── Tier-2 cache: persist the assembled answer ───────────────────────
+        if full_answer_parts:
+            redis_service.set_cached_rag_answer(scope_id, question, "".join(full_answer_parts))
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # disable Nginx buffering
+        },
+    )
+
 
 # ════════════════════════════════════════════════════════════════════════════
 #  SHARE & COMMENTS FEATURE
@@ -1234,6 +1360,120 @@ async def share_chat(request: Request, token: str, body: ShareChatRequest):
         question=body.question,
         answer=answer,
         sources_used=len(context_chunks),
+    )
+
+
+# ── Endpoint: Streaming Share Chat (SSE) — public ─────────────────────────────
+# POST /api/share/{token}/chat/stream  — same logic as the authenticated
+# streaming endpoint, but gated by a share token instead of a JWT.
+
+@app.post(
+    "/api/share/{token}/chat/stream",
+    summary="Streaming RAG chat via share link (SSE, public)",
+    tags=["Sharing"],
+)
+@limiter.limit("10/minute")
+async def share_chat_stream(request: Request, token: str, body: ShareChatRequest):
+    """
+    SSE streaming version of POST /api/share/{token}/chat.
+
+    Emits the same event format as /api/chat/stream:
+      {"type": "source_count", "sources": <int>}
+      {"type": "token",        "token":   "<delta>"}
+      {"type": "done"}
+    """
+    share = _get_active_share(token)
+    is_batch = bool(share.get("batch_id"))
+    document_id = None if is_batch else share["document_id"]
+
+    if not body.question.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Question must not be empty.",
+        )
+
+    scope_id = share.get("batch_id") or document_id or token
+    question = body.question
+    history = [h.model_dump() for h in body.chat_history]
+
+    def _generate():
+        # ── Tier-2 cache ────────────────────────────────────────────────────────
+        cached_answer = redis_service.get_cached_rag_answer(scope_id, question)
+        if cached_answer:
+            yield f"data: {json.dumps({'type': 'source_count', 'sources': 0, 'cached': True})}\n\n"
+            yield f"data: {json.dumps({'type': 'token', 'token': cached_answer})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
+        # ── Embedding ───────────────────────────────────────────────────────────────
+        try:
+            query_embedding = ai_service.generate_query_embedding(question)
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+            return
+
+        # ── Vector search ────────────────────────────────────────────────────────────
+        RAG_MATCH_COUNT = 8 if is_batch else 5
+        try:
+            if is_batch:
+                context_chunks = db_service.search_similar_chunks_by_batch(
+                    batch_id=share["batch_id"],
+                    query_embedding=query_embedding,
+                    match_count=RAG_MATCH_COUNT,
+                    match_threshold=0.0,
+                )
+            else:
+                context_chunks = db_service.search_similar_chunks(
+                    document_id=document_id,
+                    query_embedding=query_embedding,
+                    match_count=RAG_MATCH_COUNT,
+                    match_threshold=0.0,
+                )
+        except RuntimeError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': f'Vector search failed: {exc}'})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'source_count', 'sources': len(context_chunks)})}\n\n"
+
+        # ── Stream tokens ────────────────────────────────────────────────────────────
+        full_answer_parts: list[str] = []
+        try:
+            for token in ai_service.stream_rag_answer(
+                question=question,
+                context_chunks=context_chunks,
+                chat_history=history,
+            ):
+                full_answer_parts.append(token)
+                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        # ── Tier-2 cache: persist answer ────────────────────────────────────────
+        assembled = "".join(full_answer_parts)
+
+        # Persist to share chat DB (non-fatal)
+        try:
+            db_service.save_share_chat_messages(
+                share_token=token,
+                user_content=question,
+                assistant_content=assembled,
+            )
+        except RuntimeError as exc:
+            print(f"[share_chat_stream] Warning: could not persist chat message: {exc}")
+
+        if assembled:
+            redis_service.set_cached_rag_answer(scope_id, question, assembled)
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

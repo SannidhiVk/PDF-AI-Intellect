@@ -25,6 +25,7 @@ retrying won't help.
 
 import os
 import textwrap
+from typing import Iterator
 
 from groq import Groq
 from google import genai
@@ -46,6 +47,12 @@ load_dotenv()
 load_dotenv("backend/.env")
 
 logger = logging.getLogger("ai_service")
+
+# Redis caching layer — imported lazily so missing package doesn't crash startup
+try:
+    from app.services import redis_service as _redis
+except ImportError:
+    _redis = None  # type: ignore
 
 # ── Groq Connection (Summaries & RAG Chat only) ─────────────────────────────
 # The Groq client is instantiated once at module load time.
@@ -223,6 +230,9 @@ def generate_query_embedding(query: str) -> list[float]:
     search in Supabase. The returned vector is compared (cosine similarity) against
     all stored chunk embeddings to find the most relevant context passages.
 
+    Redis Tier-1 Cache: if the identical question was already embedded in the
+    last 24 h, the cached vector is returned immediately (no Gemini API call).
+
     Args:
         query: The user's raw question string.
 
@@ -233,6 +243,13 @@ def generate_query_embedding(query: str) -> list[float]:
     Raises:
         RuntimeError: Wraps any Gemini API error with a descriptive message.
     """
+    # ── Tier-1 cache: check Redis before calling Gemini ──────────────────────
+    if _redis is not None:
+        cached = _redis.get_cached_embedding(query)
+        if cached is not None:
+            logger.debug("[ai_service] Embedding cache HIT for query (len=%d)", len(query))
+            return cached
+
     client = _require_gemini_client()
     try:
         # Identical call to generate_embedding() — kept as a separate function
@@ -243,7 +260,11 @@ def generate_query_embedding(query: str) -> list[float]:
             query,
             types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSION),
         )
-        return response.embeddings[0].values
+        embedding = response.embeddings[0].values
+        # ── Cache the result for future identical queries ─────────────────────
+        if _redis is not None:
+            _redis.set_cached_embedding(query, embedding)
+        return embedding
     except Exception as exc:
         raise RuntimeError(f"Gemini query embedding error: {exc}") from exc
 
@@ -482,3 +503,89 @@ def generate_rag_answer(
         return response.choices[0].message.content.strip()
     except Exception as exc:
         raise RuntimeError(f"Groq API Chat Error: {exc}") from exc
+
+
+def stream_rag_answer(
+    question: str,
+    context_chunks: list[dict] | list[str],
+    chat_history: list[dict] | None = None,
+) -> Iterator[str]:
+    """
+    Stream a grounded RAG answer from Groq token-by-token.
+
+    This is a generator function — each ``yield`` produces the next text
+    delta received from the Groq streaming API so callers can forward
+    tokens to the client as Server-Sent Events (SSE) the moment they arrive.
+
+    The prompt-building logic mirrors ``generate_rag_answer()`` exactly so
+    answers are grounded on the same context and system prompt.
+
+    Args:
+        question:       The user's raw question string.
+        context_chunks: Retrieved chunks from the vector similarity search.
+        chat_history:   Optional list of prior turns.
+
+    Yields:
+        str: Next token / text delta from the LLM.
+
+    Raises:
+        RuntimeError: If GROQ_API_KEY is missing or the API call fails.
+    """
+    if not _groq_client:
+        raise RuntimeError("GROQ_API_KEY is missing from your .env file.")
+
+    if not context_chunks:
+        yield "I couldn't find any relevant content in this document to answer your question."
+        return
+
+    # ── Normalize & group chunks (identical to generate_rag_answer) ──────────
+    normalized: list[tuple[str, str]] = []
+    for chunk in context_chunks:
+        if isinstance(chunk, dict):
+            normalized.append((chunk.get("source") or "Document", chunk.get("text", "")))
+        else:
+            normalized.append(("Document", chunk))
+
+    grouped: dict[str, list[str]] = {}
+    for source, text in normalized:
+        grouped.setdefault(source, []).append(text)
+
+    context_block = "\n\n".join(
+        f"=== SOURCE: {source} ===\n"
+        + "\n---\n".join(f"[Chunk {i + 1}]: {text}" for i, text in enumerate(texts))
+        for source, texts in grouped.items()
+    )
+
+    # ── Build messages ───────────────────────────────────────────────────────
+    messages = [{"role": "system", "content": _RAG_SYSTEM_PROMPT}]
+
+    if chat_history:
+        for msg in chat_history[-12:]:
+            role = msg.get("role", "user")
+            messages.append({"role": role, "content": msg["content"]})
+
+    current_prompt = textwrap.dedent(f"""\
+        CONTEXT FROM DOCUMENT:
+        {context_block}
+
+        USER QUESTION:
+        {question}
+
+        Answer the user question directly based solely on the document context above.
+    """)
+    messages.append({"role": "user", "content": current_prompt})
+
+    # ── Stream from Groq ─────────────────────────────────────────────────────
+    try:
+        stream = _groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            temperature=0.2,
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta
+    except Exception as exc:
+        raise RuntimeError(f"Groq API Streaming Error: {exc}") from exc

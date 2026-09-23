@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
-import axios from "axios";
 import { Send, Bot, User, AlertCircle, Trash2, MessageSquare, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { supabase } from "@/lib/supabaseClient";
@@ -72,13 +71,13 @@ export default function ChatWindow({ batchId, documentId, documentIds, filename,
     let cancelled = false;
     setIsLoadingHistory(true);
 
-    axios
-      .get<{ id: string; role: "user" | "assistant"; content: string; created_at: string }[]>(
-        `${FASTAPI_URL}/api/share/${shareToken}/chat-history`
-      )
-      .then((res) => {
+    fetch(`${FASTAPI_URL}/api/share/${shareToken}/chat-history`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<{ id: string; role: "user" | "assistant"; content: string; created_at: string }[]>;
+      })
+      .then((history) => {
         if (cancelled) return;
-        const history = res.data;
 
         if (history.length === 0) {
           // No prior conversation — keep the welcome message
@@ -182,88 +181,132 @@ export default function ChatWindow({ batchId, documentId, documentIds, filename,
     setInput("");
     setIsLoading(true);
 
+    // Placeholder assistant message — we'll stream tokens into its content
+    const assistantId = `assistant-${Date.now()}`;
+    setMessages((prev) => [
+      ...prev,
+      { id: assistantId, role: "assistant", content: "", timestamp: new Date() },
+    ]);
+
     try {
-      // Build chat history for backend (exclude welcome message and errors)
-      // Send the last 6 turns (up to 12 messages: 6 user + 6 assistant)
+      // Build chat history for backend (exclude welcome + errors, last 12 messages)
       const history = messages
         .filter((m) => m.id !== "welcome" && !m.isError)
         .slice(-12)
         .map((m) => ({ role: m.role, content: m.content }));
 
+      // ── Determine endpoint + headers + payload ──────────────────────────────
       let endpoint: string;
-      let headers: Record<string, string> = {};
+      let headers: Record<string, string> = { "Content-Type": "application/json" };
       let payload: object;
 
       if (shareToken) {
-        // Public share-link chat — no auth needed
-        endpoint = `${FASTAPI_URL}/api/share/${shareToken}/chat`;
+        endpoint = `${FASTAPI_URL}/api/share/${shareToken}/chat/stream`;
         payload = { question: trimmed, chat_history: history };
       } else if (batchId) {
-        // Batch-scoped RAG chat
         const { data: { session } } = await supabase.auth.getSession();
         const token = session?.access_token ?? "";
-        endpoint = `${FASTAPI_URL}/api/chat`;
+        endpoint = `${FASTAPI_URL}/api/chat/stream`;
         headers["Authorization"] = `Bearer ${token}`;
         payload = { batch_id: batchId, question: trimmed, chat_history: history };
       } else if (effectiveDocIds.length > 1) {
-        // Multi-document explicit RAG chat
+        // Multi-doc: no streaming endpoint yet — fall back to JSON
         const { data: { session } } = await supabase.auth.getSession();
         const token = session?.access_token ?? "";
-        endpoint = `${FASTAPI_URL}/api/chat/multi`;
-        headers["Authorization"] = `Bearer ${token}`;
-        payload = { document_ids: effectiveDocIds, question: trimmed, chat_history: history };
+        const res = await fetch(`${FASTAPI_URL}/api/chat/multi`, {
+          method: "POST",
+          headers: { ...headers, Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ document_ids: effectiveDocIds, question: trimmed, chat_history: history }),
+          signal: AbortSignal.timeout(180_000),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: res.statusText }));
+          throw new Error(err.detail || res.statusText);
+        }
+        const data = await res.json();
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? { ...m, content: data.answer || "I couldn't find an answer to that." }
+              : m
+          )
+        );
+        return;
       } else {
-        // Authenticated owner/dashboard single document chat
         const { data: { session } } = await supabase.auth.getSession();
         const token = session?.access_token ?? "";
-        endpoint = `${FASTAPI_URL}/api/chat`;
+        endpoint = `${FASTAPI_URL}/api/chat/stream`;
         headers["Authorization"] = `Bearer ${token}`;
         payload = { document_id: documentId, question: trimmed, chat_history: history };
       }
 
-      const response = await axios.post(endpoint, payload, {
-        timeout: 180000,
+      // ── SSE streaming fetch ─────────────────────────────────────────────────
+      const res = await fetch(endpoint, {
+        method: "POST",
         headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(180_000),
       });
 
-      const assistantMessage: Message = {
-        id: `assistant-${Date.now()}`,
-        role: "assistant",
-        content: response.data.answer || response.data.response || "I couldn't find an answer to that.",
-        timestamp: new Date(),
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
-    } catch (err: unknown) {
-      // Always log the full error to DevTools for debugging
-      console.error("[ChatWindow] sendMessage error:", err);
-      let errText = "Sorry, I encountered an error. Please try again.";
-      if (axios.isAxiosError(err)) {
-        if (err.code === "ECONNABORTED" || err.message?.includes("timeout")) {
-          errText =
-            "The request timed out — the AI model is taking too long to respond. " +
-            "This usually means Ollama is loading a model into memory. Please wait a moment and try again.";
-        } else if (err.response?.data?.detail) {
-          errText = err.response.data.detail;
-        } else if (err.response?.status === 401) {
-          errText = "Your session has expired. Please refresh the page and sign in again.";
-        } else if (err.response?.status === 404) {
-          errText = "Document not found. It may have been deleted.";
-        } else if (!err.response) {
-          errText = `Could not reach the backend server (${FASTAPI_URL}). If using Render free tier, the backend might be waking up from sleep (takes ~50 seconds). Please verify NEXT_PUBLIC_FASTAPI_URL in your Vercel settings and try again in a moment.`;
-        }
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(errData.detail || `HTTP ${res.status}`);
       }
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `error-${Date.now()}`,
-          role: "assistant",
-          content: errText,
-          timestamp: new Date(),
-          isError: true,
-        },
-      ]);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        // Keep the last potentially incomplete line in buffer
+        buffer = lines.pop() ?? "";
+
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const raw = line.slice(6).trim();
+          if (!raw) continue;
+          try {
+            const evt = JSON.parse(raw);
+            if (evt.type === "token") {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId ? { ...m, content: m.content + evt.token } : m
+                )
+              );
+            } else if (evt.type === "error") {
+              throw new Error(evt.detail || "Unknown streaming error.");
+            }
+            // "source_count" and "done" events are informational — no UI change needed
+          } catch (parseErr) {
+            // Non-JSON line (e.g. keep-alive comment) — skip silently
+          }
+        }
+      }
+    } catch (err: unknown) {
+      console.error("[ChatWindow] sendMessage error:", err);
+      let errText = "Sorry, I encountered an error. Please try again.";
+      if (err instanceof Error) {
+        if (err.name === "TimeoutError" || err.message.includes("timeout")) {
+          errText =
+            "The request timed out — the AI model is taking too long to respond. " +
+            "Please wait a moment and try again.";
+        } else if (err.message) {
+          errText = err.message;
+        }
+      }
+      // Replace the empty placeholder with the error message
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? { ...m, content: errText, isError: true }
+            : m
+        )
+      );
     } finally {
       setIsLoading(false);
       textareaRef.current?.focus();
