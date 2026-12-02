@@ -210,28 +210,11 @@ export default function ChatWindow({ batchId, documentId, documentIds, filename,
         headers["Authorization"] = `Bearer ${token}`;
         payload = { batch_id: batchId, question: trimmed, chat_history: history };
       } else if (effectiveDocIds.length > 1) {
-        // Multi-doc: no streaming endpoint yet — fall back to JSON
         const { data: { session } } = await supabase.auth.getSession();
         const token = session?.access_token ?? "";
-        const res = await fetch(`${FASTAPI_URL}/api/chat/multi`, {
-          method: "POST",
-          headers: { ...headers, Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ document_ids: effectiveDocIds, question: trimmed, chat_history: history }),
-          signal: AbortSignal.timeout(180_000),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({ detail: res.statusText }));
-          throw new Error(err.detail || res.statusText);
-        }
-        const data = await res.json();
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? { ...m, content: data.answer || "I couldn't find an answer to that." }
-              : m
-          )
-        );
-        return;
+        endpoint = `${FASTAPI_URL}/api/chat/multi/stream`;
+        headers["Authorization"] = `Bearer ${token}`;
+        payload = { document_ids: effectiveDocIds, question: trimmed, chat_history: history };
       } else {
         const { data: { session } } = await supabase.auth.getSession();
         const token = session?.access_token ?? "";

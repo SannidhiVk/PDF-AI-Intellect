@@ -30,6 +30,7 @@ export interface BatchDocument {
   filename: string;
   summary: string;
   word_count?: number | null;
+  quality_warning?: string | null;
   uploadedAt: string;
 }
 
@@ -174,6 +175,7 @@ export default function DashboardPage() {
           filename: d.file_name,
           summary: d.summary,
           word_count: d.word_count,
+          quality_warning: d.quality_warning ?? null,
           uploadedAt: formatted,
         })),
       };
@@ -478,6 +480,7 @@ function UploadView({
                 <SummaryView
                   summary={currentDoc.summary}
                   filename={currentDoc.filename}
+                  qualityWarning={currentDoc.quality_warning}
                 />
                 <CommentSection
                   mode="owner"
@@ -511,6 +514,7 @@ function UploadView({
           <SummaryView
             summary={selectedBatch.documents[0].summary}
             filename={selectedBatch.documents[0].filename}
+            qualityWarning={selectedBatch.documents[0].quality_warning}
           />
 
           <CommentSection

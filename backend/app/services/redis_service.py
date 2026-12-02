@@ -1,4 +1,4 @@
-﻿"""
+"""
 redis_service.py
 -----------------
 Two-tier Redis Cloud caching layer for PDF AI Intellect.
@@ -78,19 +78,77 @@ else:
         )
 
 
-def _sha256(text):
+def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _emb_key(question):
+def _history_digest(chat_history: list[dict] | None) -> str:
+    """Compact deterministic digest of the active chat window (last 12 turns)."""
+    if not chat_history:
+        return "none"
+    normalized = [
+        {"role": m.get("role", "user"), "content": m.get("content", "")}
+        for m in chat_history[-12:]
+    ]
+    return _sha256(json.dumps(normalized, sort_keys=True, ensure_ascii=False))
+
+
+def _scope_ver_key(scope_id: str) -> str:
+    return f"scope_ver:{_sha256(scope_id)}"
+
+
+def _get_scope_version(scope_id: str) -> str:
+    """Return current monotonic version for a document/batch scope (O(1) lookup)."""
+    if not _cache_enabled or _client is None:
+        return "0"
+    try:
+        raw = _client.get(_scope_ver_key(scope_id))
+        if raw is None:
+            return "0"
+        return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    except Exception as exc:
+        logger.debug("[redis_service] _get_scope_version error (non-fatal): %s", exc)
+        return "0"
+
+
+def invalidate_scope_cache(scope_id: str) -> None:
+    """
+    Invalidate all Tier-2 RAG answers for a document/batch/multi-doc scope
+    in O(1) time by bumping its version counter (avoids expensive KEYS/SCAN).
+    """
+    if not scope_id or not _cache_enabled or _client is None:
+        return
+    try:
+        key = _scope_ver_key(scope_id)
+        _client.incr(key)
+        # Keep version key longer than the 1h RAG answer TTL
+        _client.expire(key, 86_400)
+    except Exception as exc:
+        logger.debug("[redis_service] invalidate_scope_cache error (non-fatal): %s", exc)
+
+
+def invalidate_scopes(scope_ids: list[str]) -> None:
+    """Invalidate multiple scope keys (e.g. a batch and its child documents)."""
+    for sid in scope_ids:
+        if sid:
+            invalidate_scope_cache(sid)
+
+
+def _emb_key(question: str) -> str:
     return f"emb:{_sha256(question)}"
 
 
-def _rag_key(scope_id, question):
-    return f"rag:{_sha256(scope_id + '|' + question)}"
+def _rag_key(
+    scope_id: str,
+    question: str,
+    chat_history: list[dict] | None = None,
+    version: str = "0",
+) -> str:
+    hist_hash = _history_digest(chat_history)
+    return f"rag:v{version}:{_sha256(scope_id + '|' + hist_hash + '|' + question)}"
 
 
-def get_cached_embedding(question):
+def get_cached_embedding(question: str):
     if not _cache_enabled or _client is None:
         return None
     try:
@@ -103,7 +161,7 @@ def get_cached_embedding(question):
         return None
 
 
-def set_cached_embedding(question, embedding, ttl=86_400):
+def set_cached_embedding(question: str, embedding, ttl: int = 86_400) -> None:
     if not _cache_enabled or _client is None:
         return
     try:
@@ -112,27 +170,53 @@ def set_cached_embedding(question, embedding, ttl=86_400):
         logger.debug("[redis_service] set_cached_embedding error (non-fatal): %s", exc)
 
 
-def get_cached_rag_answer(scope_id, question):
+def get_cached_rag_answer(
+    scope_id: str,
+    question: str,
+    chat_history: list[dict] | None = None,
+):
     if not _cache_enabled or _client is None:
         return None
     try:
-        raw = _client.get(_rag_key(scope_id, question))
+        ver = _get_scope_version(scope_id)
+        raw = _client.get(_rag_key(scope_id, question, chat_history, version=ver))
         if raw is None:
             return None
-        return raw.decode("utf-8")
+        return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
     except Exception as exc:
         logger.debug("[redis_service] get_cached_rag_answer error (non-fatal): %s", exc)
         return None
 
 
-def set_cached_rag_answer(scope_id, question, answer, ttl=3_600):
+def set_cached_rag_answer(
+    scope_id: str,
+    question: str,
+    answer: str,
+    ttl: int = 3_600,
+    chat_history: list[dict] | None = None,
+) -> None:
     if not _cache_enabled or _client is None:
         return
     try:
-        _client.setex(_rag_key(scope_id, question), ttl, answer.encode("utf-8"))
+        ver = _get_scope_version(scope_id)
+        _client.setex(
+            _rag_key(scope_id, question, chat_history, version=ver),
+            ttl,
+            answer.encode("utf-8"),
+        )
     except Exception as exc:
         logger.debug("[redis_service] set_cached_rag_answer error (non-fatal): %s", exc)
 
 
-def is_cache_enabled():
+def is_cache_enabled() -> bool:
     return _cache_enabled
+
+
+def get_redis_client():
+    """Return the shared Redis client if connected, else None."""
+    return _client if _cache_enabled else None
+
+
+def get_redis_url() -> str:
+    """Return configured REDIS_URL (empty string if unset)."""
+    return _REDIS_URL

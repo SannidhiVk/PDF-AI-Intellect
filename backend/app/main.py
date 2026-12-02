@@ -21,27 +21,39 @@ from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 load_dotenv()  # noqa: E402 — intentionally before service imports
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status  # noqa: E402
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import StreamingResponse  # noqa: E402
 from pydantic import BaseModel, EmailStr, Field  # noqa: E402
 from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
-from typing import Literal, Optional  # noqa: E402
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware  # noqa: E402
+from typing import Any, Callable, Literal, Optional  # noqa: E402
 
 from slowapi import Limiter, _rate_limit_exceeded_handler  # noqa: E402
 from slowapi.util import get_remote_address  # noqa: E402
 from slowapi.errors import RateLimitExceeded  # noqa: E402
 
 from app.auth import get_current_user  # noqa: E402
-from app.services import ai_service, db_service, pdf_service  # noqa: E402
+from app.services import ai_service, db_service, job_service, pdf_service  # noqa: E402
 from app.services import redis_service  # noqa: E402
+from app.worker import process_batch_job  # noqa: E402
 import asyncio
 import json
 
 # ── Rate Limiter (SlowAPI — per-IP token bucket) ──────────────────────────────
-# Key function: identify callers by their real IP.
-# SlowAPI reads X-Forwarded-For automatically when behind a proxy (Render/Vercel).
-limiter = Limiter(key_func=get_remote_address)
+# Uses Redis Cloud when connected so rate limits are shared across load-balanced
+# replicas; falls back to in-memory storage when Redis is disabled/unreachable.
+_limiter_storage = (
+    redis_service.get_redis_url()
+    if redis_service.is_cache_enabled() and redis_service.get_redis_url()
+    else "memory://"
+)
+limiter = Limiter(
+    key_func=get_remote_address,
+    storage_uri=_limiter_storage,
+    in_memory_fallback_enabled=True,
+    swallow_errors=True,
+)
 # ── Lifespan (startup / shutdown hooks) ───────────────────────────────────────
 
 @asynccontextmanager
@@ -132,17 +144,21 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 
 # ── Health Check ───────────────────────────────────────────────────────────────
 
-@app.get("/")
-@app.get("/health")
+@app.get("/", tags=["Health"])
+@app.get("/health", tags=["Health"])
 async def health_check():
-    """Health check endpoint for Render and deployment platforms."""
+    """Health check endpoint for load balancers, Render, and deployment platforms."""
     return {
         "status": "ok",
         "service": "PDF AI Assistant API",
+        "cache": "enabled" if redis_service.is_cache_enabled() else "disabled",
+        "worker_mode": "external" if job_service.use_external_worker() else "embedded",
+        "instance": os.environ.get("HOSTNAME", "local"),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -157,6 +173,7 @@ class ProcessPdfResponse(BaseModel):
     summary: str
     message: str
     batch_id: str | None = None
+    quality_warning: str | None = None
 
 
 class BatchDocumentItem(BaseModel):
@@ -165,6 +182,7 @@ class BatchDocumentItem(BaseModel):
     chunk_count: int
     summary: str
     word_count: int | None = None
+    quality_warning: str | None = None
 
 
 class BatchFailedItem(BaseModel):
@@ -179,6 +197,28 @@ class ProcessBatchResponse(BaseModel):
     documents: list[BatchDocumentItem]
     failed: list[BatchFailedItem] = []
     message: str
+
+
+class JobSubmitResponse(BaseModel):
+    job_id: str
+    batch_id: str
+    title: str
+    status: Literal["pending", "processing", "completed", "failed"]
+    total_files: int
+    message: str
+
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    batch_id: str
+    title: str
+    status: Literal["pending", "processing", "completed", "failed"]
+    total_files: int
+    processed_files: int
+    created_at: str
+    updated_at: str
+    result: ProcessBatchResponse | None = None
+    error: str | None = None
 
 
 class SummarizeRequest(BaseModel):
@@ -257,12 +297,6 @@ _TOKEN_RE = re.compile(
 )
 
 
-@app.get("/", tags=["Health"])
-async def root():
-    """Simple health-check endpoint."""
-    return {"status": "ok", "message": "PDF AI Assistant API is running."}
-
-
 # ── Endpoint 0: List Batches / Documents ──────────────────────────────────────
 
 @app.get(
@@ -309,12 +343,15 @@ async def delete_batch(
     batch_id: str,
     user_id: str = Depends(get_current_user),
 ):
-    deleted = db_service.delete_batch(batch_id=batch_id, user_id=user_id)
+    batch = await asyncio.to_thread(db_service.get_batch_by_id, batch_id, user_id=user_id)
+    deleted = await asyncio.to_thread(db_service.delete_batch, batch_id=batch_id, user_id=user_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Batch not found or you do not have permission to delete it.",
         )
+    doc_ids = [str(d["id"]) for d in (batch.get("documents") or [])] if batch else []
+    redis_service.invalidate_scopes([batch_id, *doc_ids])
     return {"message": "Batch deleted successfully.", "batch_id": batch_id}
 
 
@@ -350,28 +387,36 @@ async def delete_document(
     document_id: str,
     user_id: str = Depends(get_current_user),
 ):
-    deleted = db_service.delete_document(document_id=document_id, user_id=user_id)
+    doc = await asyncio.to_thread(db_service.get_document_by_id, document_id, user_id=user_id)
+    deleted = await asyncio.to_thread(db_service.delete_document, document_id=document_id, user_id=user_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found or you do not have permission to delete it.",
         )
+    scopes = [document_id]
+    if doc and doc.get("batch_id"):
+        scopes.append(str(doc["batch_id"]))
+    redis_service.invalidate_scopes(scopes)
     return {"message": "Document deleted successfully.", "document_id": document_id}
 
 
 # ── Helper for processing a single PDF in a batch ─────────────────────────────
 
-async def _process_pdf_file_contents(
+def _process_pdf_file_contents_sync(
     file_bytes: bytes,
     filename: str,
     user_id: str,
     batch_id: str | None = None,
-) -> tuple[dict, int, str]:
+) -> tuple[dict, int, str, str | None]:
     """
-    Extracts text, chunks, embeds with Gemini, summarizes with Groq, and stores DB rows.
-    Returns (doc_record, chunk_count, summary).
+    Synchronous PDF ingestion pipeline (run inside a worker thread).
+    Returns (doc_record, chunk_count, summary, quality_warning).
     """
     raw_text = pdf_service.extract_text_from_pdf(file_bytes)
+    quality = pdf_service.assess_extraction_quality(raw_text)
+    quality_warning = quality["reason"] if quality.get("is_likely_garbled") else None
+
     chunk_objects = pdf_service.split_text_into_chunks(raw_text, source_filename=filename)
     chunk_texts = [c.text for c in chunk_objects]
     chunk_metadatas = [c.metadata for c in chunk_objects]
@@ -397,7 +442,32 @@ async def _process_pdf_file_contents(
         batch_id=batch_id,
     )
 
-    return doc_record, len(chunk_objects), summary
+    return doc_record, len(chunk_objects), summary, quality_warning
+
+
+async def _process_pdf_file_contents(
+    file_bytes: bytes,
+    filename: str,
+    user_id: str,
+    batch_id: str | None = None,
+) -> tuple[dict, int, str, str | None]:
+    """Non-blocking wrapper around _process_pdf_file_contents_sync."""
+    return await asyncio.to_thread(
+        _process_pdf_file_contents_sync,
+        file_bytes,
+        filename,
+        user_id,
+        batch_id,
+    )
+
+
+def _compute_batch_title(filenames: list[str]) -> str:
+    if len(filenames) == 1:
+        return filenames[0] or "Document"
+    title = f"Batch ({len(filenames)} files): {', '.join([name or 'doc' for name in filenames[:2]])}"
+    if len(filenames) > 2:
+        title += "..."
+    return title
 
 
 # ── Endpoint 1a: Process Batch (Multiple PDFs in 1 Session) ───────────────────
@@ -453,7 +523,7 @@ async def process_batch(
                     f"({len(file_bytes) // 1_048_576} MB uploaded). "
                     "Please compress or split your PDF."
                 )
-            doc_rec, chunk_count, summary = await _process_pdf_file_contents(
+            doc_rec, chunk_count, summary, quality_warning = await _process_pdf_file_contents(
                 file_bytes=file_bytes,
                 filename=filename,
                 user_id=user_id,
@@ -466,6 +536,7 @@ async def process_batch(
                     chunk_count=chunk_count,
                     summary=summary,
                     word_count=doc_rec.get("word_count"),
+                    quality_warning=quality_warning,
                 )
             )
         except Exception as exc:
@@ -539,7 +610,7 @@ async def process_pdf(
         batch_id = None
 
     try:
-        doc_record, chunk_count, summary = await _process_pdf_file_contents(
+        doc_record, chunk_count, summary, quality_warning = await _process_pdf_file_contents(
             file_bytes=file_bytes,
             filename=filename,
             user_id=user_id,
@@ -566,8 +637,116 @@ async def process_pdf(
         chunk_count=chunk_count,
         summary=summary,
         batch_id=batch_id,
+        quality_warning=quality_warning,
         message="PDF processed and stored successfully.",
     )
+
+
+# ── Endpoint 1c: Async Producer-Consumer Batch Upload (HTTP 202 + Polling) ────
+
+@app.post(
+    "/api/jobs/process-batch",
+    response_model=JobSubmitResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Enqueue multiple PDFs for asynchronous background processing",
+    tags=["Jobs"],
+)
+@limiter.limit("5/minute")
+async def submit_batch_job(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(..., description="The PDF files to process asynchronously."),
+    user_id: str = Depends(get_current_user),
+):
+    """
+    Producer endpoint: validates uploaded PDFs, creates the batch row, queues
+    a job (Redis queue in external-worker mode, or non-blocking background task
+    in embedded mode), and immediately returns HTTP 202 Accepted with a job_id.
+    """
+    if not files:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="No files provided.",
+        )
+
+    validated_files: list[tuple[str, bytes]] = []
+    for file in files:
+        filename = file.filename or "unknown.pdf"
+        if file.content_type not in ("application/pdf", "application/octet-stream") and not filename.lower().endswith(".pdf"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Only PDF files are accepted (invalid file: {filename}).",
+            )
+        file_bytes = await file.read()
+        if len(file_bytes) > MAX_PDF_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    f"File '{filename}' exceeds the 20 MB limit "
+                    f"({len(file_bytes) // 1_048_576} MB uploaded). "
+                    "Please compress or split your PDF."
+                ),
+            )
+        validated_files.append((filename, file_bytes))
+
+    batch_title = _compute_batch_title([name for name, _ in validated_files])
+    batch_row = await asyncio.to_thread(db_service.create_batch, user_id=user_id, title=batch_title)
+    batch_id = str(batch_row["id"])
+
+    job = job_service.create_job(
+        user_id=user_id,
+        batch_id=batch_id,
+        title=batch_title,
+        total_files=len(validated_files),
+    )
+
+    enqueued_externally = False
+    if job_service.use_external_worker():
+        enqueued_externally = job_service.enqueue_external_job(
+            job_id=job["job_id"],
+            user_id=user_id,
+            batch_id=batch_id,
+            title=batch_title,
+            files_data=validated_files,
+        )
+
+    if not enqueued_externally:
+        background_tasks.add_task(
+            process_batch_job,
+            job_id=job["job_id"],
+            user_id=user_id,
+            batch_id=batch_id,
+            title=batch_title,
+            files_data=validated_files,
+        )
+
+    return JobSubmitResponse(
+        job_id=job["job_id"],
+        batch_id=batch_id,
+        title=batch_title,
+        status="pending",
+        total_files=len(validated_files),
+        message="PDF batch accepted for background processing.",
+    )
+
+
+@app.get(
+    "/api/jobs/{job_id}",
+    response_model=JobStatusResponse,
+    summary="Poll background PDF processing job status",
+    tags=["Jobs"],
+)
+async def get_job_status(
+    job_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    job = job_service.get_job(job_id)
+    if not job or job.get("user_id") != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found or you do not have permission to view it.",
+        )
+    return JobStatusResponse(**job)
 
 
 # ── Endpoint 2: Summarise ─────────────────────────────────────────────────────
@@ -608,7 +787,174 @@ async def summarize(request: Request, body: SummarizeRequest, user_id: str = Dep
     )
 
 
-# ── Endpoint 3: Chat (RAG) ────────────────────────────────────────────────────
+# ── Endpoint 3: Chat (RAG) — Shared Helpers ───────────────────────────────────
+
+def _retrieve_context_chunks(
+    *,
+    query_embedding: list[float],
+    batch_id: str | None = None,
+    document_id: str | None = None,
+    document_ids: list[str] | None = None,
+):
+    """Unified vector-search dispatcher for single-doc, batch, and multi-doc RAG."""
+    if batch_id:
+        return db_service.search_similar_chunks_by_batch(
+            batch_id=batch_id,
+            query_embedding=query_embedding,
+            match_count=8,
+            match_threshold=0.0,
+        )
+    if document_ids and len(document_ids) > 1:
+        return db_service.search_similar_chunks_multi(
+            document_ids=document_ids,
+            query_embedding=query_embedding,
+            match_count=8,
+            match_threshold=0.0,
+        )
+    target_doc_id = document_ids[0] if document_ids else document_id
+    return db_service.search_similar_chunks(
+        document_id=target_doc_id,
+        query_embedding=query_embedding,
+        match_count=8 if document_ids else 5,
+        match_threshold=0.0,
+    )
+
+
+def _execute_sync_rag(
+    *,
+    scope_id: str,
+    question: str,
+    history: list[dict],
+    batch_id: str | None = None,
+    document_id: str | None = None,
+    document_ids: list[str] | None = None,
+) -> tuple[str, int]:
+    """
+    Shared synchronous RAG pipeline (run in a worker thread) with Tier-1
+    embedding cache and Tier-2 history-aware answer cache.
+    Returns (answer, sources_used).
+    """
+    cached = redis_service.get_cached_rag_answer(scope_id, question, history)
+    if cached:
+        return cached, 0
+
+    try:
+        query_embedding = ai_service.generate_query_embedding(question)
+    except Exception as exc:
+        if "RESOURCE_EXHAUSTED" in str(exc) or "429" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="AI service is temporarily busy — please wait a few seconds and try again.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to generate query embedding: {exc}",
+        )
+
+    try:
+        context_chunks = _retrieve_context_chunks(
+            query_embedding=query_embedding,
+            batch_id=batch_id,
+            document_id=document_id,
+            document_ids=document_ids,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Vector search failed: {exc}",
+        )
+
+    try:
+        answer = ai_service.generate_rag_answer(
+            question=question,
+            context_chunks=context_chunks,
+            chat_history=history,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Groq answer generation failed: {exc}",
+        )
+
+    if answer:
+        redis_service.set_cached_rag_answer(
+            scope_id, question, answer, chat_history=history
+        )
+    return answer, len(context_chunks)
+
+
+def _build_sse_rag_response(
+    *,
+    scope_id: str,
+    question: str,
+    history: list[dict],
+    batch_id: str | None = None,
+    document_id: str | None = None,
+    document_ids: list[str] | None = None,
+    on_complete: Callable[[str], None] | None = None,
+) -> StreamingResponse:
+    """Shared SSE generator for authenticated, multi-doc, and public share streams."""
+    def _generate():
+        cached_answer = redis_service.get_cached_rag_answer(scope_id, question, history)
+        if cached_answer:
+            yield f"data: {json.dumps({'type': 'source_count', 'sources': 0, 'cached': True})}\n\n"
+            yield f"data: {json.dumps({'type': 'token', 'token': cached_answer})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            if on_complete:
+                on_complete(cached_answer)
+            return
+
+        try:
+            query_embedding = ai_service.generate_query_embedding(question)
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+            return
+
+        try:
+            context_chunks = _retrieve_context_chunks(
+                query_embedding=query_embedding,
+                batch_id=batch_id,
+                document_id=document_id,
+                document_ids=document_ids,
+            )
+        except RuntimeError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': f'Vector search failed: {exc}'})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'source_count', 'sources': len(context_chunks)})}\n\n"
+
+        full_answer_parts: list[str] = []
+        try:
+            for token in ai_service.stream_rag_answer(
+                question=question,
+                context_chunks=context_chunks,
+                chat_history=history,
+            ):
+                full_answer_parts.append(token)
+                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+            return
+
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        assembled = "".join(full_answer_parts)
+        if assembled:
+            redis_service.set_cached_rag_answer(
+                scope_id, question, assembled, chat_history=history
+            )
+        if on_complete and assembled:
+            on_complete(assembled)
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # disable Nginx buffering
+        },
+    )
+
 
 @app.post(
     "/api/chat",
@@ -632,73 +978,37 @@ async def chat(request: Request, body: ChatRequest, user_id: str = Depends(get_c
 
     # Verify ownership
     if body.batch_id:
-        batch = db_service.get_batch_by_id(body.batch_id, user_id=user_id)
+        batch = await asyncio.to_thread(db_service.get_batch_by_id, body.batch_id, user_id=user_id)
         if not batch:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Batch not found or you do not have permission to access it.",
             )
     elif body.document_id:
-        doc = db_service.get_document_by_id(body.document_id, user_id=user_id)
+        doc = await asyncio.to_thread(db_service.get_document_by_id, body.document_id, user_id=user_id)
         if not doc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Document not found or you do not have permission to access it.",
             )
 
-    try:
-        query_embedding = ai_service.generate_query_embedding(body.question)
-    except Exception as exc:
-        if "RESOURCE_EXHAUSTED" in str(exc) or "429" in str(exc):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="AI service is temporarily busy — please wait a few seconds and try again.",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to generate query embedding: {exc}",
-        )
-
-    RAG_MATCH_COUNT = 8 if body.batch_id else 5
-    try:
-        if body.batch_id:
-            context_chunks = db_service.search_similar_chunks_by_batch(
-                batch_id=body.batch_id,
-                query_embedding=query_embedding,
-                match_count=RAG_MATCH_COUNT,
-                match_threshold=0.0,
-            )
-        else:
-            context_chunks = db_service.search_similar_chunks(
-                document_id=body.document_id,
-                query_embedding=query_embedding,
-                match_count=RAG_MATCH_COUNT,
-                match_threshold=0.0,
-            )
-    except RuntimeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Vector search failed: {exc}",
-        )
-
-    try:
-        answer = ai_service.generate_rag_answer(
-            question=body.question,
-            context_chunks=context_chunks,
-            chat_history=[h.model_dump() for h in body.chat_history],
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Groq answer generation failed: {exc}",
-        )
+    scope_id = body.batch_id or body.document_id or ""
+    history = [h.model_dump() for h in body.chat_history]
+    answer, sources_used = await asyncio.to_thread(
+        _execute_sync_rag,
+        scope_id=scope_id,
+        question=body.question,
+        history=history,
+        batch_id=body.batch_id,
+        document_id=body.document_id,
+    )
 
     return ChatResponse(
         document_id=body.document_id,
         batch_id=body.batch_id,
         question=body.question,
         answer=answer,
-        sources_used=len(context_chunks),
+        sources_used=sources_used,
     )
 
 
@@ -754,70 +1064,70 @@ async def chat_multi(request: Request, body: MultiChatRequest, user_id: str = De
             detail="Question must not be empty.",
         )
 
-    # Verify ownership of every document ID
     for doc_id in body.document_ids:
-        doc = db_service.get_document_by_id(doc_id, user_id=user_id)
+        doc = await asyncio.to_thread(db_service.get_document_by_id, doc_id, user_id=user_id)
         if not doc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Document {doc_id} not found or you do not have permission to access it.",
             )
 
-    try:
-        query_embedding = ai_service.generate_query_embedding(body.question)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to generate query embedding: {exc}",
-        )
-
-    # If only one doc, fall back to the single-doc RPC for efficiency
-    try:
-        if len(body.document_ids) == 1:
-            context_chunks = db_service.search_similar_chunks(
-                document_id=body.document_ids[0],
-                query_embedding=query_embedding,
-                match_count=8,
-                match_threshold=0.0,
-            )
-        else:
-            context_chunks = db_service.search_similar_chunks_multi(
-                document_ids=body.document_ids,
-                query_embedding=query_embedding,
-                match_count=8,
-                match_threshold=0.0,
-            )
-    except RuntimeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Vector search failed: {exc}",
-        )
-
-    try:
-        answer = ai_service.generate_rag_answer(
-            question=body.question,
-            context_chunks=context_chunks,
-            chat_history=[h.model_dump() for h in body.chat_history],
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Groq answer generation failed: {exc}",
-        )
+    scope_id = ",".join(sorted(body.document_ids))
+    history = [h.model_dump() for h in body.chat_history]
+    answer, sources_used = await asyncio.to_thread(
+        _execute_sync_rag,
+        scope_id=scope_id,
+        question=body.question,
+        history=history,
+        document_ids=body.document_ids,
+    )
 
     return MultiChatResponse(
         document_ids=body.document_ids,
         question=body.question,
         answer=answer,
-        sources_used=len(context_chunks),
+        sources_used=sources_used,
     )
 
+
+@app.post(
+    "/api/chat/multi/stream",
+    summary="Streaming RAG chat across multiple documents (SSE) — authenticated",
+    tags=["AI"],
+)
+@limiter.limit("30/minute")
+async def chat_multi_stream(request: Request, body: MultiChatRequest, user_id: str = Depends(get_current_user)):
+    """SSE streaming version of POST /api/chat/multi."""
+    if len(body.document_ids) < 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide at least one document_id.",
+        )
+    if not body.question.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Question must not be empty.",
+        )
+
+    for doc_id in body.document_ids:
+        doc = await asyncio.to_thread(db_service.get_document_by_id, doc_id, user_id=user_id)
+        if not doc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document {doc_id} not found or you do not have permission to access it.",
+            )
+
+    scope_id = ",".join(sorted(body.document_ids))
+    history = [h.model_dump() for h in body.chat_history]
+    return _build_sse_rag_response(
+        scope_id=scope_id,
+        question=body.question,
+        history=history,
+        document_ids=body.document_ids,
+    )
+
+
 # ── Endpoint 3c: Streaming Chat (SSE) ────────────────────────────────────────
-# POST /api/chat/stream  — same auth + RAG logic as /api/chat, but streams
-# Groq tokens via text/event-stream so the user sees words appear in real-time.
-# Also incorporates Tier-2 Redis cache: if the exact (scope, question) was
-# answered within the last hour, the cached answer is streamed back instantly
-# without touching the vector DB or Groq.
 
 @app.post(
     "/api/chat/stream",
@@ -827,19 +1137,7 @@ async def chat_multi(request: Request, body: MultiChatRequest, user_id: str = De
 @limiter.limit("30/minute")
 async def chat_stream(request: Request, body: ChatRequest, user_id: str = Depends(get_current_user)):
     """
-    SSE streaming version of POST /api/chat.
-
-    Emits a sequence of newline-delimited JSON events:
-      {"type": "source_count", "sources": <int>}
-      {"type": "token",        "token":   "<delta>"}
-      ...repeated per token...
-      {"type": "done"}
-
-    On error, emits:
-      {"type": "error", "detail": "<message>"}
-
-    If a Redis-cached answer exists for this exact question + scope, the
-    cache hit is streamed instantly as a single token without LLM/vector calls.
+    SSE streaming version of POST /api/chat with Tier-1 and Tier-2 Redis cache.
     """
     if not body.question.strip():
         raise HTTPException(
@@ -852,87 +1150,23 @@ async def chat_stream(request: Request, body: ChatRequest, user_id: str = Depend
             detail="Must provide either 'batch_id' or 'document_id'.",
         )
 
-    # Verify ownership
     if body.batch_id:
-        batch = db_service.get_batch_by_id(body.batch_id, user_id=user_id)
+        batch = await asyncio.to_thread(db_service.get_batch_by_id, body.batch_id, user_id=user_id)
         if not batch:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found or you do not have permission to access it.")
     elif body.document_id:
-        doc = db_service.get_document_by_id(body.document_id, user_id=user_id)
+        doc = await asyncio.to_thread(db_service.get_document_by_id, body.document_id, user_id=user_id)
         if not doc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found or you do not have permission to access it.")
 
     scope_id = body.batch_id or body.document_id or ""
-    question = body.question
     history = [h.model_dump() for h in body.chat_history]
-
-    def _generate():
-        # ── Tier-2 cache check: return cached answer instantly ────────────────
-        cached_answer = redis_service.get_cached_rag_answer(scope_id, question)
-        if cached_answer:
-            yield f"data: {json.dumps({'type': 'source_count', 'sources': 0, 'cached': True})}\n\n"
-            yield f"data: {json.dumps({'type': 'token', 'token': cached_answer})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            return
-
-        # ── Embedding (Tier-1 cache handled inside generate_query_embedding) ──
-        try:
-            query_embedding = ai_service.generate_query_embedding(question)
-        except Exception as exc:
-            detail = str(exc)
-            yield f"data: {json.dumps({'type': 'error', 'detail': detail})}\n\n"
-            return
-
-        # ── Vector search ────────────────────────────────────────────────────
-        RAG_MATCH_COUNT = 8 if body.batch_id else 5
-        try:
-            if body.batch_id:
-                context_chunks = db_service.search_similar_chunks_by_batch(
-                    batch_id=body.batch_id,
-                    query_embedding=query_embedding,
-                    match_count=RAG_MATCH_COUNT,
-                    match_threshold=0.0,
-                )
-            else:
-                context_chunks = db_service.search_similar_chunks(
-                    document_id=body.document_id,
-                    query_embedding=query_embedding,
-                    match_count=RAG_MATCH_COUNT,
-                    match_threshold=0.0,
-                )
-        except RuntimeError as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': f'Vector search failed: {exc}'})}\n\n"
-            return
-
-        yield f"data: {json.dumps({'type': 'source_count', 'sources': len(context_chunks)})}\n\n"
-
-        # ── Stream Groq tokens ───────────────────────────────────────────────
-        full_answer_parts: list[str] = []
-        try:
-            for token in ai_service.stream_rag_answer(
-                question=question,
-                context_chunks=context_chunks,
-                chat_history=history,
-            ):
-                full_answer_parts.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
-            return
-
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        # ── Tier-2 cache: persist the assembled answer ───────────────────────
-        if full_answer_parts:
-            redis_service.set_cached_rag_answer(scope_id, question, "".join(full_answer_parts))
-
-    return StreamingResponse(
-        _generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # disable Nginx buffering
-        },
+    return _build_sse_rag_response(
+        scope_id=scope_id,
+        question=body.question,
+        history=history,
+        batch_id=body.batch_id,
+        document_id=body.document_id,
     )
 
 
@@ -1290,7 +1524,7 @@ async def get_share_info(token: str):
 )
 @limiter.limit("10/minute")
 async def share_chat(request: Request, token: str, body: ShareChatRequest):
-    share = _get_active_share(token)
+    share = await asyncio.to_thread(_get_active_share, token)
     is_batch = bool(share.get("batch_id"))
     document_id = None if is_batch else share["document_id"]
 
@@ -1300,58 +1534,25 @@ async def share_chat(request: Request, token: str, body: ShareChatRequest):
             detail="Question must not be empty.",
         )
 
-    try:
-        query_embedding = ai_service.generate_query_embedding(body.question)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to generate query embedding: {exc}",
-        )
-
-    RAG_MATCH_COUNT = 8 if is_batch else 5
-    try:
-        if is_batch:
-            context_chunks = db_service.search_similar_chunks_by_batch(
-                batch_id=share["batch_id"],
-                query_embedding=query_embedding,
-                match_count=RAG_MATCH_COUNT,
-                match_threshold=0.0,
-            )
-        else:
-            context_chunks = db_service.search_similar_chunks(
-                document_id=document_id,
-                query_embedding=query_embedding,
-                match_count=RAG_MATCH_COUNT,
-                match_threshold=0.0,
-            )
-    except RuntimeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Vector search failed: {exc}",
-        )
+    scope_id = share.get("batch_id") or document_id or token
+    history = [h.model_dump() for h in body.chat_history]
+    answer, sources_used = await asyncio.to_thread(
+        _execute_sync_rag,
+        scope_id=scope_id,
+        question=body.question,
+        history=history,
+        batch_id=share.get("batch_id") if is_batch else None,
+        document_id=document_id,
+    )
 
     try:
-        answer = ai_service.generate_rag_answer(
-            question=body.question,
-            context_chunks=context_chunks,
-            chat_history=[h.model_dump() for h in body.chat_history],
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Groq answer generation failed: {exc}",
-        )
-
-    # Persist the Q&A pair so future visitors see the full conversation history.
-    # Non-fatal — a DB failure here should not break the chat response.
-    try:
-        db_service.save_share_chat_messages(
+        await asyncio.to_thread(
+            db_service.save_share_chat_messages,
             share_token=token,
             user_content=body.question,
             assistant_content=answer,
         )
     except RuntimeError as exc:
-        # Log but don't surface to the caller — the answer was generated fine.
         print(f"[share_chat] Warning: could not persist chat message: {exc}")
 
     return ChatResponse(
@@ -1359,13 +1560,11 @@ async def share_chat(request: Request, token: str, body: ShareChatRequest):
         batch_id=share.get("batch_id"),
         question=body.question,
         answer=answer,
-        sources_used=len(context_chunks),
+        sources_used=sources_used,
     )
 
 
 # ── Endpoint: Streaming Share Chat (SSE) — public ─────────────────────────────
-# POST /api/share/{token}/chat/stream  — same logic as the authenticated
-# streaming endpoint, but gated by a share token instead of a JWT.
 
 @app.post(
     "/api/share/{token}/chat/stream",
@@ -1376,13 +1575,9 @@ async def share_chat(request: Request, token: str, body: ShareChatRequest):
 async def share_chat_stream(request: Request, token: str, body: ShareChatRequest):
     """
     SSE streaming version of POST /api/share/{token}/chat.
-
-    Emits the same event format as /api/chat/stream:
-      {"type": "source_count", "sources": <int>}
-      {"type": "token",        "token":   "<delta>"}
-      {"type": "done"}
+    Persists Q&A messages to Postgres on both fresh generations and cache hits.
     """
-    share = _get_active_share(token)
+    share = await asyncio.to_thread(_get_active_share, token)
     is_batch = bool(share.get("batch_id"))
     document_id = None if is_batch else share["document_id"]
 
@@ -1396,65 +1591,7 @@ async def share_chat_stream(request: Request, token: str, body: ShareChatRequest
     question = body.question
     history = [h.model_dump() for h in body.chat_history]
 
-    def _generate():
-        # ── Tier-2 cache ────────────────────────────────────────────────────────
-        cached_answer = redis_service.get_cached_rag_answer(scope_id, question)
-        if cached_answer:
-            yield f"data: {json.dumps({'type': 'source_count', 'sources': 0, 'cached': True})}\n\n"
-            yield f"data: {json.dumps({'type': 'token', 'token': cached_answer})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            return
-
-        # ── Embedding ───────────────────────────────────────────────────────────────
-        try:
-            query_embedding = ai_service.generate_query_embedding(question)
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
-            return
-
-        # ── Vector search ────────────────────────────────────────────────────────────
-        RAG_MATCH_COUNT = 8 if is_batch else 5
-        try:
-            if is_batch:
-                context_chunks = db_service.search_similar_chunks_by_batch(
-                    batch_id=share["batch_id"],
-                    query_embedding=query_embedding,
-                    match_count=RAG_MATCH_COUNT,
-                    match_threshold=0.0,
-                )
-            else:
-                context_chunks = db_service.search_similar_chunks(
-                    document_id=document_id,
-                    query_embedding=query_embedding,
-                    match_count=RAG_MATCH_COUNT,
-                    match_threshold=0.0,
-                )
-        except RuntimeError as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': f'Vector search failed: {exc}'})}\n\n"
-            return
-
-        yield f"data: {json.dumps({'type': 'source_count', 'sources': len(context_chunks)})}\n\n"
-
-        # ── Stream tokens ────────────────────────────────────────────────────────────
-        full_answer_parts: list[str] = []
-        try:
-            for token in ai_service.stream_rag_answer(
-                question=question,
-                context_chunks=context_chunks,
-                chat_history=history,
-            ):
-                full_answer_parts.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
-            return
-
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        # ── Tier-2 cache: persist answer ────────────────────────────────────────
-        assembled = "".join(full_answer_parts)
-
-        # Persist to share chat DB (non-fatal)
+    def _persist_share_turn(assembled: str) -> None:
         try:
             db_service.save_share_chat_messages(
                 share_token=token,
@@ -1464,16 +1601,13 @@ async def share_chat_stream(request: Request, token: str, body: ShareChatRequest
         except RuntimeError as exc:
             print(f"[share_chat_stream] Warning: could not persist chat message: {exc}")
 
-        if assembled:
-            redis_service.set_cached_rag_answer(scope_id, question, assembled)
-
-    return StreamingResponse(
-        _generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
+    return _build_sse_rag_response(
+        scope_id=scope_id,
+        question=question,
+        history=history,
+        batch_id=share.get("batch_id") if is_batch else None,
+        document_id=document_id,
+        on_complete=_persist_share_turn,
     )
 
 

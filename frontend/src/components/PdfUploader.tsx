@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { supabase } from "@/lib/supabaseClient";
 
 const FASTAPI_URL = process.env.NEXT_PUBLIC_FASTAPI_URL || "http://127.0.0.1:8000";
+const MAX_PDF_BYTES = 20 * 1024 * 1024; // Must match backend MAX_PDF_BYTES (20 MB)
 
 type FileStatus = "idle" | "processing" | "success" | "error";
 
@@ -35,8 +36,20 @@ export interface BatchSuccessData {
     summary: string;
     chunk_count: number;
     word_count?: number | null;
+    quality_warning?: string | null;
   }>;
   failed?: Array<{ filename: string; error: string }>;
+}
+
+interface JobStatusResponse {
+  job_id: string;
+  batch_id: string;
+  title: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  total_files: number;
+  processed_files: number;
+  result?: BatchSuccessData | null;
+  error?: string | null;
 }
 
 interface PdfUploaderProps {
@@ -48,14 +61,16 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
   const [queue, setQueue] = useState<FileEntry[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
+  const [jobProgress, setJobProgress] = useState<{ processed: number; total: number } | null>(null);
   const [partialWarnings, setPartialWarnings] = useState<Array<{ filename: string; error: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // ── Process all queued files in ONE batch request ──────────────────────────
+  // ── Submit queued files as async job and poll until completion ────────────
   const processBatchQueue = useCallback(
-    async (entries: FileEntry[]) => {
+    async (entries: FileEntry[], rejectedWarnings: Array<{ filename: string; error: string }> = []) => {
       setIsRunning(true);
-      setPartialWarnings([]);
+      setJobProgress({ processed: 0, total: entries.length });
+      setPartialWarnings(rejectedWarnings);
 
       const { data: { session } } = await supabase.auth.getSession();
       const token = session?.access_token;
@@ -65,10 +80,10 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
           prev.map((e) => ({ ...e, status: "error", error: "Not signed in. Please refresh." }))
         );
         setIsRunning(false);
+        setJobProgress(null);
         return;
       }
 
-      // Mark all idle files as processing
       setQueue((prev) =>
         prev.map((e) => (e.status === "idle" ? { ...e, status: "processing" } : e))
       );
@@ -79,19 +94,47 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
       });
 
       try {
-        const response = await axios.post<BatchSuccessData>(
-          `${FASTAPI_URL}/api/process-batch`,
+        const submitRes = await axios.post<{ job_id: string }>(
+          `${FASTAPI_URL}/api/jobs/process-batch`,
           formData,
           {
             headers: {
               "Content-Type": "multipart/form-data",
               Authorization: `Bearer ${token}`,
             },
-            timeout: 300000, // 5 minutes for multi-file batches
+            timeout: 60000,
           }
         );
 
-        const resData = response.data;
+        const jobId = submitRes.data.job_id;
+        let resData: BatchSuccessData | null = null;
+        const maxPollAttempts = 180; // up to ~6 minutes
+
+        for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          const statusRes = await axios.get<JobStatusResponse>(
+            `${FASTAPI_URL}/api/jobs/${jobId}`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              timeout: 15000,
+            }
+          );
+          const job = statusRes.data;
+          setJobProgress({ processed: job.processed_files, total: job.total_files });
+
+          if (job.status === "completed" && job.result) {
+            resData = job.result;
+            break;
+          }
+          if (job.status === "failed") {
+            throw new Error(job.error || "PDF processing job failed.");
+          }
+        }
+
+        if (!resData) {
+          throw new Error("Processing is taking longer than expected. Please refresh shortly.");
+        }
+
         const succeededNames = new Set(resData.documents.map((d) => d.file_name));
         const failedMap = new Map((resData.failed || []).map((f) => [f.filename, f.error]));
 
@@ -107,8 +150,9 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
           })
         );
 
-        if (resData.failed && resData.failed.length > 0) {
-          setPartialWarnings(resData.failed);
+        const combinedWarnings = [...rejectedWarnings, ...(resData.failed || [])];
+        if (combinedWarnings.length > 0) {
+          setPartialWarnings(combinedWarnings);
         }
 
         onSuccess(resData);
@@ -117,14 +161,18 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
         if (axios.isAxiosError(err)) {
           const detail = err.response?.data?.detail;
           if (typeof detail === "string") msg = detail;
+          else if (err.response?.status === 413) msg = "One or more files exceed the 20 MB limit.";
           else if (err.response?.status === 504) msg = "Server timed out processing PDFs. Try smaller files.";
           else if (!err.response) msg = "Cannot reach the backend server.";
+        } else if (err instanceof Error && err.message) {
+          msg = err.message;
         }
         setQueue((prev) =>
           prev.map((e) => ({ ...e, status: "error", error: msg }))
         );
       } finally {
         setIsRunning(false);
+        setJobProgress(null);
       }
     },
     [onSuccess]
@@ -133,17 +181,32 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
   // ── Add files from drop or input ───────────────────────────────────────────
   const addFiles = useCallback(
     (files: FileList | File[]) => {
-      const valid = Array.from(files).filter(
-        (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")
-      ).filter((f) => f.size <= 50 * 1024 * 1024);
+      const valid: File[] = [];
+      const rejected: Array<{ filename: string; error: string }> = [];
 
-      if (valid.length === 0) return;
+      for (const f of Array.from(files)) {
+        const isPdf = f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf");
+        if (!isPdf) {
+          rejected.push({ filename: f.name, error: "Only PDF files are accepted." });
+          continue;
+        }
+        if (f.size > MAX_PDF_BYTES) {
+          rejected.push({ filename: f.name, error: "Exceeds the 20 MB per-file limit." });
+          continue;
+        }
+        valid.push(f);
+      }
+
+      if (valid.length === 0) {
+        if (rejected.length > 0) setPartialWarnings(rejected);
+        return;
+      }
 
       const newEntries: FileEntry[] = valid.map((f) => ({ file: f, status: "idle" }));
 
       setQueue(newEntries);
-      setPartialWarnings([]);
-      setTimeout(() => processBatchQueue(newEntries), 0);
+      setPartialWarnings(rejected);
+      setTimeout(() => processBatchQueue(newEntries, rejected), 0);
     },
     [processBatchQueue]
   );
@@ -215,6 +278,7 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
             <div>
               <p className="text-sm font-semibold text-gray-200">
                 Processing {queue.length} file{queue.length !== 1 ? "s" : ""} in batch…
+                {jobProgress ? ` (${jobProgress.processed}/${jobProgress.total})` : ""}
               </p>
               <p className="mt-1 text-xs text-gray-500">Extracting, embedding & generating summaries</p>
             </div>
@@ -234,7 +298,7 @@ export default function PdfUploader({ onSuccess, userId }: PdfUploaderProps) {
               <p className="text-sm font-semibold text-gray-200">
                 {isDragOver ? "Drop your PDFs here" : "Drag & drop one or more PDFs"}
               </p>
-              <p className="mt-1 text-xs text-gray-500">or click to browse — up to 50 MB each</p>
+              <p className="mt-1 text-xs text-gray-500">or click to browse — up to 20 MB each</p>
             </div>
             <span className="flex items-center gap-1.5 rounded-full border border-gray-700 bg-gray-800/60 px-3 py-1 text-xs font-medium text-gray-400">
               <Plus className="h-3 w-3" />

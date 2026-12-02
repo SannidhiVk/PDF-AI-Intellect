@@ -27,7 +27,7 @@ RETURNS TABLE (
 LANGUAGE plpgsql VOLATILE
 AS $$
 BEGIN
-    SET LOCAL ivfflat.probes = 10;
+    SET LOCAL hnsw.ef_search = 100;
 
     RETURN QUERY
         SELECT
@@ -66,7 +66,7 @@ RETURNS TABLE (
 LANGUAGE plpgsql VOLATILE
 AS $$
 BEGIN
-    SET LOCAL ivfflat.probes = 10;
+    SET LOCAL hnsw.ef_search = 100;
 
     RETURN QUERY
         SELECT

@@ -9,15 +9,17 @@ import {
   ChevronUp,
   BookOpen,
   Sparkles,
+  AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface SummaryViewProps {
   summary: string;
   filename: string;
+  qualityWarning?: string | null;
 }
 
-export default function SummaryView({ summary, filename }: SummaryViewProps) {
+export default function SummaryView({ summary, filename, qualityWarning }: SummaryViewProps) {
   const [isExpanded, setIsExpanded] = useState(true);
 
   // Word count
@@ -76,6 +78,15 @@ export default function SummaryView({ summary, filename }: SummaryViewProps) {
         )}
       >
         <div className="overflow-y-auto max-h-[600px] px-6 py-5 scrollbar-thin">
+          {qualityWarning && (
+            <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-amber-700/50 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-300">
+              <AlertTriangle className="h-4 w-4 text-amber-400 flex-shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold">Extraction quality notice: </span>
+                <span>{qualityWarning}</span>
+              </div>
+            </div>
+          )}
           {summary.trim().length > 0 ? (
             <div
               className={cn(
